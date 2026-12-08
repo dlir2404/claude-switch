@@ -47,7 +47,7 @@ func main() {
 	case "remove", "rm":
 		handleRemove(args)
 	case "rename-by-email":
-		handleRenameByEmail()
+		handleRenameByEmail(args)
 	case "config":
 		handleConfig(args)
 	case "doctor":
@@ -64,8 +64,9 @@ func main() {
 		printUsage()
 	default:
 		// Check if first arg is a profile name to switch directly
-		if p, err := profile.ResolveProfile(cmd); err == nil {
-			_ = profile.SwitchToProfile(p, false)
+		// Same locked, journaled path as `use`.
+		if _, err := profile.ResolveProfile(cmd); err == nil {
+			handleUse(os.Args[1:])
 			return
 		}
 		printUsage()
@@ -90,7 +91,7 @@ Sử dụng:
   claude-switch handoff pin <f> Ghim snapshot quan trọng không cho tự động dọn dẹp
   claude-switch add [tên]       Tạo tài khoản mới và mở app để đăng nhập
   claude-switch remove <tên>    Xóa một profile
-  claude-switch rename-by-email Quét và đổi tên thư mục các profile cũ theo email
+  claude-switch rename-by-email [--force] Quét và đổi tên thư mục các profile cũ theo email
   claude-switch config          Xem hoặc sửa cấu hình LLM / Handoff
   claude-switch doctor          Kiểm tra symlink, quyền extension và trạng thái app
   claude-switch recover         Khôi phục phiên chuyển đổi nếu bị gián đoạn giữa chừng
@@ -282,7 +283,12 @@ func handleUse(args []string) {
 		currentProfile, _ = profile.ResolveProfile(activeName)
 	}
 
-	opID := fmt.Sprintf("op_%d", time.Now().Unix())
+	if activeName == targetProfile.Name && profile.IsRunning() {
+		fmt.Printf("Profile '%s' đã đang được sử dụng và Claude Desktop đang chạy.\n", targetProfile.Name)
+		return
+	}
+
+	opID := fmt.Sprintf("op_%d", time.Now().UnixNano())
 	sourceName := ""
 	if currentProfile != nil {
 		sourceName = currentProfile.Name
@@ -292,25 +298,47 @@ func handleUse(args []string) {
 		os.Exit(1)
 	}
 
+	// If the switch is abandoned, Claude must not be left closed, and the
+	// journal must not ask `recover` to finish a switch the user never got.
+	wasRunning := profile.IsRunning()
+	fail := func(format string, a ...any) {
+		fmt.Printf(format, a...)
+		if profile.GetActiveProfileName() == activeName {
+			profile.ClearJournal()
+		}
+		if wasRunning && !profile.IsRunning() {
+			fmt.Println("Đang mở lại Claude Desktop với profile hiện tại...")
+			_ = exec.Command("open", "-a", "Claude").Run()
+		}
+		lock.Release()
+		os.Exit(1)
+	}
+
 	var handoffPath string
 	if doHandoff && currentProfile != nil && currentProfile.Name != targetProfile.Name {
 		result, err := executeHandoffFlow(currentProfile, targetProfile, useLatest, conversationUUID, force, allowWithoutHandoff)
 		if err != nil {
-			fmt.Printf("Lỗi Handoff: %v\n", err)
-			os.Exit(1)
+			fail("Lỗi Handoff: %v\n", err)
 		}
 		if result != nil && result.SnapshotPath != "" {
 			handoffPath = result.SnapshotPath
-			if err := profile.RecordJournalStep(opID, sourceName, targetProfile.Name, handoffPath, profile.StepHandoffDone); err != nil {
-				fmt.Printf("Lỗi ghi journal: %v\n", err)
-				os.Exit(1)
-			}
+		}
+	}
+
+	if err := profile.QuitApp(force); err != nil {
+		fail("Lỗi: %v\n", err)
+	}
+	if err := profile.RecordJournalStep(opID, sourceName, targetProfile.Name, handoffPath, profile.StepClaudeStopped); err != nil {
+		fail("Lỗi ghi journal: %v\n", err)
+	}
+	if handoffPath != "" {
+		if err := profile.RecordJournalStep(opID, sourceName, targetProfile.Name, handoffPath, profile.StepHandoffDone); err != nil {
+			fail("Lỗi ghi journal: %v\n", err)
 		}
 	}
 
 	if err := profile.SwitchToProfile(targetProfile, force); err != nil {
-		fmt.Printf("Lỗi: %v\n", err)
-		os.Exit(1)
+		fail("Lỗi: %v\n", err)
 	}
 
 	if err := profile.RecordJournalStep(opID, sourceName, targetProfile.Name, handoffPath, profile.StepSymlinkUpdated); err != nil {
@@ -340,6 +368,27 @@ func handleRecover() {
 		return
 	}
 	fmt.Printf("Phát hiện phiên chuyển đổi chưa hoàn tất: %s (%s -> %s, bước: %s)\n", j.OperationID, j.Source, j.Target, j.Step)
+
+	switch profile.RecoveryActionFor(j, profile.GetActiveProfileName()) {
+	case profile.RecoverDiscard:
+		// Nothing was changed yet (the user may have cancelled): keep the
+		// current profile instead of forcing a switch.
+		profile.ClearJournal()
+		fmt.Println("Phiên dừng trước khi đóng Claude, chưa có thay đổi nào. Đã xóa journal, giữ nguyên profile hiện tại.")
+		if !profile.IsRunning() && profile.GetActiveProfileName() != "" {
+			_ = exec.Command("open", "-a", "Claude").Run()
+		}
+		return
+	case profile.RecoverLaunchOnly:
+		profile.ClearJournal()
+		fmt.Printf("Symlink đã trỏ đúng tới '%s'.\n", j.Target)
+		if !profile.IsRunning() {
+			_ = exec.Command("open", "-a", "Claude").Run()
+		}
+		fmt.Println("✓ Đã phục hồi thành công!")
+		return
+	}
+
 	targetProfile, err := profile.ResolveProfile(j.Target)
 	if err != nil {
 		fmt.Printf("Lỗi: Không tìm thấy profile đích '%s': %v\n", j.Target, err)
@@ -686,9 +735,18 @@ func handleRemove(args []string) {
 	fmt.Printf("Đã xóa profile: %s\n", p.Name)
 }
 
-func handleRenameByEmail() {
-	if err := profile.RenameProfilesByEmail(); err != nil {
+func handleRenameByEmail(args []string) {
+	lock, err := profile.AcquireSwitchLock()
+	if err != nil {
 		fmt.Printf("Lỗi: %v\n", err)
+		os.Exit(1)
+	}
+	defer lock.Release()
+
+	if err := profile.RenameProfilesByEmail(hasFlag(args, "--force")); err != nil {
+		fmt.Printf("Lỗi: %v\n", err)
+		lock.Release()
+		os.Exit(1)
 	} else {
 		fmt.Println("Đã hoàn tất kiểm tra và cập nhật tên profile theo email.")
 	}

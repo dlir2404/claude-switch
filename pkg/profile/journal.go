@@ -64,3 +64,26 @@ func ReadJournal() (*SwitchJournal, error) {
 	}
 	return &j, nil
 }
+
+type RecoveryAction int
+
+const (
+	// RecoverDiscard: the switch stopped before Claude was closed; nothing changed.
+	RecoverDiscard RecoveryAction = iota
+	// RecoverLaunchOnly: the symlink already points at the target.
+	RecoverLaunchOnly
+	// RecoverCompleteSwitch: Claude was stopped (and any handoff made); finish the switch.
+	RecoverCompleteSwitch
+)
+
+// RecoveryActionFor decides what `recover` should do for a journal, given the
+// profile the data symlink points at now.
+func RecoveryActionFor(j *SwitchJournal, activeName string) RecoveryAction {
+	if activeName != "" && activeName == j.Target {
+		return RecoverLaunchOnly
+	}
+	if j.Step == StepStarted {
+		return RecoverDiscard
+	}
+	return RecoverCompleteSwitch
+}

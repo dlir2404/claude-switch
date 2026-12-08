@@ -152,7 +152,9 @@ func SwitchToProfile(target *ProfileItem, force bool) error {
 	}
 
 	// Ensure allowed_directories in extension
-	EnsureFilesystemExtensionConfig(target.Path)
+	if err := EnsureFilesystemExtensionConfig(target.Path); err != nil {
+		fmt.Printf("⚠️  Cảnh báo: không thể cập nhật cấu hình extension filesystem: %v\n", err)
+	}
 
 	if fi, err := os.Lstat(dataDir); err == nil {
 		if fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
@@ -164,20 +166,8 @@ func SwitchToProfile(target *ProfileItem, force bool) error {
 		}
 	}
 
-	// Atomic symlink swap using temp symlink and rename
-	tmpLink := filepath.Join(filepath.Dir(dataDir), fmt.Sprintf(".Claude.tmp.%d", time.Now().UnixNano()))
-	_ = os.Remove(tmpLink)
-	if err := os.Symlink(target.Path, tmpLink); err != nil {
-		return fmt.Errorf("không thể tạo symlink tạm: %w", err)
-	}
-	if err := os.Rename(tmpLink, dataDir); err != nil {
-		_ = os.Remove(tmpLink)
-		return fmt.Errorf("không thể cập nhật symlink dataDir: %w", err)
-	}
-
-	resolved, err := os.Readlink(dataDir)
-	if err != nil || resolved != target.Path {
-		return fmt.Errorf("xác minh symlink dataDir thất bại: trỏ tới %q, mong đợi %q", resolved, target.Path)
+	if err := ReplaceSymlinkAtomic(target.Path, dataDir); err != nil {
+		return err
 	}
 
 	displayName := target.Name
@@ -190,40 +180,88 @@ func SwitchToProfile(target *ProfileItem, force bool) error {
 	return nil
 }
 
-func EnsureFilesystemExtensionConfig(profilePath string) {
-	settingsDir := filepath.Join(profilePath, "Claude Extensions Settings")
-	_ = os.MkdirAll(settingsDir, 0755)
+// ReplaceSymlinkAtomic points link at target by creating a temp symlink in the
+// same directory and renaming it over link, then verifies the result.
+func ReplaceSymlinkAtomic(target, link string) error {
+	tmpLink := filepath.Join(filepath.Dir(link), fmt.Sprintf(".%s.tmp.%d", filepath.Base(link), time.Now().UnixNano()))
+	_ = os.Remove(tmpLink)
+	if err := os.Symlink(target, tmpLink); err != nil {
+		return fmt.Errorf("không thể tạo symlink tạm: %w", err)
+	}
+	if err := os.Rename(tmpLink, link); err != nil {
+		_ = os.Remove(tmpLink)
+		return fmt.Errorf("không thể cập nhật symlink %s: %w", link, err)
+	}
+	resolved, err := os.Readlink(link)
+	if err != nil || resolved != target {
+		return fmt.Errorf("xác minh symlink thất bại: %s trỏ tới %q, mong đợi %q", link, resolved, target)
+	}
+	return nil
+}
 
+// EnsureFilesystemExtensionConfig makes sure the handoffs folder is in the
+// filesystem extension's allowed_directories. An existing file keeps every
+// other field and its isEnabled value; only a missing file is created enabled.
+func EnsureFilesystemExtensionConfig(profilePath string) error {
+	settingsDir := filepath.Join(profilePath, "Claude Extensions Settings")
 	configFile := filepath.Join(settingsDir, "ant.dir.ant.anthropic.filesystem.json")
 	handoffsBase := config.GetBaseDir()
 
-	type fsConfig struct {
-		IsEnabled  bool `json:"isEnabled"`
-		UserConfig struct {
-			AllowedDirectories []string `json:"allowed_directories"`
-		} `json:"userConfig"`
-	}
-
-	cfg := fsConfig{IsEnabled: true}
+	cfg := map[string]any{}
+	perm := os.FileMode(0644)
 	if data, err := os.ReadFile(configFile); err == nil {
-		_ = json.Unmarshal(data, &cfg)
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return fmt.Errorf("không đọc được %s, giữ nguyên file: %w", configFile, err)
+		}
+		if fi, err := os.Stat(configFile); err == nil {
+			perm = fi.Mode().Perm()
+		}
+	} else if os.IsNotExist(err) {
+		cfg["isEnabled"] = true
+	} else {
+		return err
 	}
 
-	hasHandoffs := false
-	for _, dir := range cfg.UserConfig.AllowedDirectories {
-		if dir == handoffsBase || dir == config.GetHandoffsDir() {
-			hasHandoffs = true
-			break
+	userConfig, ok := cfg["userConfig"].(map[string]any)
+	if !ok {
+		if _, exists := cfg["userConfig"]; exists {
+			return fmt.Errorf("userConfig trong %s có kiểu không hợp lệ, giữ nguyên file", configFile)
+		}
+		userConfig = map[string]any{}
+	}
+	var dirs []any
+	if raw, exists := userConfig["allowed_directories"]; exists {
+		list, ok := raw.([]any)
+		if !ok {
+			return fmt.Errorf("allowed_directories trong %s có kiểu không hợp lệ, giữ nguyên file", configFile)
+		}
+		dirs = list
+	}
+	for _, d := range dirs {
+		if s, ok := d.(string); ok && (s == handoffsBase || s == config.GetHandoffsDir()) {
+			return nil
 		}
 	}
 
-	if !hasHandoffs {
-		cfg.UserConfig.AllowedDirectories = append(cfg.UserConfig.AllowedDirectories, handoffsBase)
-		data, err := json.MarshalIndent(cfg, "", "  ")
-		if err == nil {
-			_ = os.WriteFile(configFile, data, 0644)
-		}
+	userConfig["allowed_directories"] = append(dirs, handoffsBase)
+	cfg["userConfig"] = userConfig
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
 	}
+	if err := os.MkdirAll(settingsDir, 0755); err != nil {
+		return err
+	}
+	tmp := configFile + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, configFile); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func RestartApp(force bool) error {
@@ -240,12 +278,17 @@ func RestartApp(force bool) error {
 		return err
 	}
 
-	EnsureFilesystemExtensionConfig(p.Path)
+	if err := EnsureFilesystemExtensionConfig(p.Path); err != nil {
+		fmt.Printf("⚠️  Cảnh báo: không thể cập nhật cấu hình extension filesystem: %v\n", err)
+	}
 	fmt.Printf("Đang khởi động lại Claude Desktop với profile '%s'...\n", p.Name)
 	return exec.Command("open", "-a", "Claude").Run()
 }
 
-func RenameProfilesByEmail() error {
+// RenameProfilesByEmail renames each profile folder to its account email.
+// The caller must hold the switch lock. Claude Desktop is closed before the
+// active profile is moved and reopened afterwards if it was running.
+func RenameProfilesByEmail(force bool) error {
 	profiles, err := ListProfiles()
 	if err != nil {
 		return err
@@ -253,24 +296,53 @@ func RenameProfilesByEmail() error {
 
 	activeName := GetActiveProfileName()
 	dataDir := GetDataDir()
+	wasRunning := false
+	var errs []string
 
 	for _, p := range profiles {
-		if p.AccountInfo != nil && p.AccountInfo.Email != "" && p.Name != p.AccountInfo.Email {
-			newPath := filepath.Join(filepath.Dir(p.Path), p.AccountInfo.Email)
-			if _, err := os.Stat(newPath); err == nil {
-				fmt.Printf("Bỏ qua %s: Thư mục %s đã tồn tại\n", p.Name, p.AccountInfo.Email)
-				continue
-			}
-			fmt.Printf("Đổi tên profile: %s -> %s\n", p.Name, p.AccountInfo.Email)
-			if err := os.Rename(p.Path, newPath); err != nil {
-				fmt.Printf("Lỗi khi đổi tên %s: %v\n", p.Name, err)
-				continue
-			}
-			if p.Name == activeName {
-				_ = os.Remove(dataDir)
-				_ = os.Symlink(newPath, dataDir)
+		if p.AccountInfo == nil || p.AccountInfo.Email == "" || p.Name == p.AccountInfo.Email {
+			continue
+		}
+		newName := p.AccountInfo.Email
+		if err := ValidateProfileName(newName); err != nil {
+			fmt.Printf("Bỏ qua %s: %v\n", p.Name, err)
+			continue
+		}
+		newPath := filepath.Join(filepath.Dir(p.Path), newName)
+		if _, err := os.Lstat(newPath); err == nil {
+			fmt.Printf("Bỏ qua %s: Thư mục %s đã tồn tại\n", p.Name, newName)
+			continue
+		}
+
+		isActive := p.Name == activeName
+		if isActive && IsRunning() {
+			wasRunning = true
+			if err := QuitApp(force); err != nil {
+				return fmt.Errorf("cần đóng Claude Desktop trước khi đổi tên profile đang dùng: %w", err)
 			}
 		}
+
+		fmt.Printf("Đổi tên profile: %s -> %s\n", p.Name, newName)
+		if err := os.Rename(p.Path, newPath); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", p.Name, err))
+			continue
+		}
+		if isActive {
+			if err := ReplaceSymlinkAtomic(newPath, dataDir); err != nil {
+				// Put the folder back so the existing symlink is valid again.
+				if rbErr := os.Rename(newPath, p.Path); rbErr != nil {
+					return fmt.Errorf("đổi symlink thất bại (%v) và không thể hoàn tác đổi tên (%v); dữ liệu đang ở %s", err, rbErr, newPath)
+				}
+				errs = append(errs, fmt.Sprintf("%s: %v (đã hoàn tác)", p.Name, err))
+			}
+		}
+	}
+
+	if wasRunning && !IsRunning() {
+		_ = exec.Command("open", "-a", "Claude").Run()
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("một số profile không đổi tên được: %s", strings.Join(errs, "; "))
 	}
 	return nil
 }
