@@ -181,6 +181,53 @@ Binary được đặt tại `~/.local/bin/claude-switch`.
 
 ---
 
-## 6. Tài liệu kỹ thuật chi tiết
+## 6. Gỡ cài đặt & khôi phục Claude Desktop về ban đầu
+
+Khi đang dùng `claude-switch`, `~/Library/Application Support/Claude` là một **symlink** trỏ tới profile đang hoạt động. Nếu không cần nhiều tài khoản nữa, script [`scripts/restore-original.sh`](./scripts/restore-original.sh) đưa Claude Desktop về dùng một thư mục dữ liệu thật như lúc chưa cài tool, **giữ nguyên profile đang dùng** (đăng nhập, lịch sử, extension).
+
+> ⚠️ Đừng xóa thẳng thư mục profiles khi Claude còn trỏ vào đó: app sẽ mất đăng nhập và dữ liệu.
+
+**Trước khi chạy:**
+- Mở Claude Desktop và kiểm tra tài khoản đang đăng nhập là tài khoản bạn muốn giữ. Nếu không phải, `claude-switch use <email>` sang đúng profile trước.
+- Chạy trong **Terminal của macOS**, không chạy trong Claude: script sẽ thoát Claude Desktop.
+- Thoát app menu bar (`Quit Menu Bar`) và bỏ khỏi Login Items nếu đã bật *Launch at Login*.
+
+**Xem trước (không thay đổi gì):**
+```bash
+./scripts/restore-original.sh --dry-run --cleanup
+```
+
+**Khôi phục:**
+```bash
+./scripts/restore-original.sh            # chỉ khôi phục, giữ các profile khác
+./scripts/restore-original.sh --cleanup  # khôi phục và chuyển profile khác + ~/.claude-switch vào Thùng rác
+```
+
+Script thực hiện:
+1. Thoát Claude Desktop và chờ app tắt hẳn (nếu không tắt được thì dừng, không đổi gì).
+2. Thay symlink bằng thư mục thật: chuyển (rename, không copy) profile đang dùng về `~/Library/Application Support/Claude`. Nếu bước này lỗi, symlink cũ được đặt lại.
+3. Để lại symlink tương thích ở đường dẫn cũ của profile, trỏ về thư mục mới, để các phiên Claude Code / worktree đã lưu đường dẫn cũ vẫn mở được.
+4. Bỏ `~/.claude-switch` khỏi `allowed_directories` của extension Filesystem (giữ nguyên các thiết lập khác).
+5. Với `--cleanup`: chuyển các profile khác và `~/.claude-switch` (config, handoffs) vào **Thùng rác**, chưa xóa hẳn.
+6. Mở lại Claude Desktop.
+
+Nếu `Application Support/Claude` đã là thư mục thật, script báo và không làm gì.
+
+**Sau khi chạy:**
+- Mở Claude và kiểm tra đúng tài khoản.
+- Trong Thùng rác, các profile cũ có thể chứa phiên local agent (`local-agent-mode-sessions`) chỉ lưu trên máy; lấy ra nếu cần trước khi dọn Thùng rác.
+- Gỡ binary và app menu bar:
+  ```bash
+  rm -rf ~/.local/bin/claude-switch ~/.local/bin/claude-switch-bar.app
+  ```
+- Khi không còn cần đường dẫn cũ, xóa symlink tương thích (ví dụ với profile tên `work`, thư mục profiles cũ là `~/.claude-desktop-profiles`):
+  ```bash
+  rm ~/.claude-switch/profiles/work 2>/dev/null; rm ~/.claude-desktop-profiles/work 2>/dev/null
+  rmdir ~/.claude-switch/profiles ~/.claude-switch ~/.claude-desktop-profiles 2>/dev/null
+  ```
+
+---
+
+## 7. Tài liệu kỹ thuật chi tiết
 
 Chi tiết kiến trúc, cấu trúc module Go & Swift, cơ chế bóc tách LevelDB và lộ trình phát triển xem tại [PLAN.md](./PLAN.md).
